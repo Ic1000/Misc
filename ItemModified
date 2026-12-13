@@ -1,0 +1,192 @@
+-- Standalone Smoothie, RiftSmoothie & Workspace Bandage Heal Script
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+local HEAL_AMOUNTS = {
+	Smoothie = 30,
+	RiftSmoothie = 40,
+}
+
+local BANDAGE_HEAL = 20
+local COOLDOWN = 1 -- Chống kích hoạt lặp khi vật phẩm biến mất sau khi dùng
+
+local function healPlayer(amount)
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.Health > 0 then
+		local maxHp = humanoid.MaxHealth > 0 and humanoid.MaxHealth or 100
+		humanoid.Health = math.min(humanoid.Health + amount, maxHp)
+	end
+end
+
+-- =========================================================
+-- PHẦN 1: SMOOTHIE & RIFTSMOOTHIE (TRONG BACKPACK / CHARACTER)
+-- =========================================================
+local function hookSmoothieTool(tool)
+	if not tool or not tool:IsA("Tool") then
+		return
+	end
+
+	local healAmount = HEAL_AMOUNTS[tool.Name]
+	if not healAmount then
+		return
+	end
+
+	if tool:GetAttribute("_SmoothieHooked") then
+		return
+	end
+	tool:SetAttribute("_SmoothieHooked", true)
+
+	local triggered = false
+	local connections = {}
+
+	local function disconnectAll()
+		for _, conn in ipairs(connections) do
+			if conn.Connected then
+				conn:Disconnect()
+			end
+		end
+		table.clear(connections)
+	end
+
+	local function applyHeal()
+		if triggered then
+			return
+		end
+		triggered = true
+
+		healPlayer(healAmount)
+		disconnectAll()
+
+		task.delay(COOLDOWN, function()
+			triggered = false
+		end)
+	end
+
+	table.insert(connections, tool.Activated:Connect(applyHeal))
+	table.insert(connections, tool.Destroying:Connect(applyHeal))
+
+	table.insert(connections, tool.AncestryChanged:Connect(function(_, newParent)
+		local character = LocalPlayer.Character
+		local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+		if newParent ~= character and newParent ~= backpack then
+			applyHeal()
+		end
+	end))
+end
+
+local function scanContainer(container)
+	if not container then
+		return
+	end
+
+	for _, item in ipairs(container:GetChildren()) do
+		hookSmoothieTool(item)
+	end
+
+	return container.ChildAdded:Connect(function(child)
+		hookSmoothieTool(child)
+	end)
+end
+
+local activeContainerConns = {}
+
+local function setupPlayerContainers(character)
+	for _, conn in ipairs(activeContainerConns) do
+		if conn.Connected then
+			conn:Disconnect()
+		end
+	end
+	table.clear(activeContainerConns)
+
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack") or LocalPlayer:WaitForChild("Backpack", 10)
+	local c1 = scanContainer(character)
+	local c2 = scanContainer(backpack)
+
+	if c1 then table.insert(activeContainerConns, c1) end
+	if c2 then table.insert(activeContainerConns, c2) end
+end
+
+if LocalPlayer.Character then
+	setupPlayerContainers(LocalPlayer.Character)
+end
+
+LocalPlayer.CharacterAdded:Connect(function(newChar)
+	setupPlayerContainers(newChar)
+end)
+
+-- =========================================================
+-- PHẦN 2: BANDAGE TRONG WORKSPACE / PHÒNG HIỆN TẠI
+-- =========================================================
+local function bindBandagePrompt(bandageObj, prompt)
+	if not bandageObj or not prompt or not prompt:IsA("ProximityPrompt") then
+		return
+	end
+
+	if prompt:GetAttribute("_BandagePromptHooked") then
+		return
+	end
+	prompt:SetAttribute("_BandagePromptHooked", true)
+
+	local used = false
+	prompt.Triggered:Connect(function(playerWhoTriggered)
+		-- Chỉ xử lý nếu chính người chơi local tương tác (hoặc nếu game không truyền player)
+		if playerWhoTriggered and playerWhoTriggered ~= LocalPlayer then
+			return
+		end
+		if used then
+			return
+		end
+		used = true
+
+		healPlayer(BANDAGE_HEAL)
+
+		if bandageObj and bandageObj.Parent then
+			bandageObj:Destroy()
+		end
+	end)
+end
+
+local function hookBandageObject(obj)
+	if not obj or obj.Name ~= "Bandage" then
+		return
+	end
+
+	-- Bỏ qua nếu Bandage đang là Tool cầm trên tay người chơi khác
+	if obj:IsA("Tool") and Players:GetPlayerFromCharacter(obj.Parent) then
+		return
+	end
+
+	if obj:GetAttribute("_BandageHooked") then
+		return
+	end
+	obj:SetAttribute("_BandageHooked", true)
+
+	-- Tìm tất cả ProximityPrompt có sẵn bên trong Bandage
+	for _, desc in ipairs(obj:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") then
+			bindBandagePrompt(obj, desc)
+		end
+	end
+
+	-- Phòng trường hợp ProximityPrompt được tạo ra sau khi Bandage vừa spawn
+	obj.DescendantAdded:Connect(function(desc)
+		if desc:IsA("ProximityPrompt") then
+			bindBandagePrompt(obj, desc)
+		end
+	end)
+end
+
+-- Quét toàn bộ Workspace (bao gồm CurrentRooms và các phòng mới sinh ra)
+for _, desc in ipairs(Workspace:GetDescendants()) do
+	if desc.Name == "Bandage" then
+		hookBandageObject(desc)
+	end
+end
+
+Workspace.DescendantAdded:Connect(function(desc)
+	if desc.Name == "Bandage" then
+		hookBandageObject(desc)
+	end
+end)
