@@ -52,6 +52,10 @@ local Storage = {
 	DeathTypes = {
 		["Yellow"] = {"yellow", "curious"},
 		["Blue"] = {"blue", "guiding"}
+	},
+	CrucifixTypes = {
+		["guiding"] = { Color = Color3.fromRGB(137, 207, 255) },
+		["curious"] = { Color = Color3.fromRGB(255, 227, 137) }
 	}
 }
 
@@ -150,12 +154,12 @@ local CONST = {
 				Shake = false
 			},
 			Rebounding = {
-           	Enabled = true,
-           	Type = "Ambush", -- Có thể đặt "FigureNodes" hoặc giữ "Ambush"/"Blitz" + UseFigureNodes = true
-            	UseFigureNodes = false,
-               	Min = 2,
-                	Max = 4,
-            	Delay = 2
+	Enabled = true,
+	Type = "Ambush", -- Có thể đặt "FigureNodes" hoặc giữ "Ambush"/"Blitz" + UseFigureNodes = true
+	UseFigureNodes = false,
+	Min = 2,
+	Max = 4,
+	Delay = 2
 },
 			Lights = {
 				Flicker = {
@@ -289,6 +293,121 @@ local function GetCurrentRoom(latest: boolean): Model?
 	return nil
 end
 
+local function GetNearbyRooms(): { Model }
+	local rooms = {}
+	local latestRoomNum = GameData and GameData:FindFirstChild("LatestRoom") and GameData.LatestRoom.Value
+	local currentRoomNum = LocalPlayer:GetAttribute("CurrentRoom")
+	local centerIndex = tonumber(latestRoomNum) or tonumber(currentRoomNum)
+
+	if typeof(centerIndex) == "number" then
+		for idx = math.max(0, centerIndex - 1), centerIndex + 1 do
+			local room = CurrentRooms:FindFirstChild(tostring(idx))
+			if room then
+				table.insert(rooms, room)
+			end
+		end
+	else
+		for _, room in ipairs(CurrentRooms:GetChildren()) do
+			table.insert(rooms, room)
+		end
+	end
+
+	return rooms
+end
+
+local function IsCharacterHidden(char: Model?, hrp: BasePart?): boolean
+	if not char then return false end
+	if char:GetAttribute("Hiding") == true or LocalPlayer:GetAttribute("Hiding") == true then
+		return true
+	end
+	if not hrp then return false end
+
+	for _, room in ipairs(GetNearbyRooms()) do
+		for _, desc in ipairs(room:GetDescendants()) do
+			if desc:IsA("Model") then
+				local lower = desc.Name:lower()
+				if lower:find("wardrobe") or lower:find("closet") or lower:find("locker") or lower:find("bed") then
+					local ok, cf, size = pcall(desc.GetBoundingBox, desc)
+					if ok and cf and size then
+						local localPos = cf:PointToObjectSpace(hrp.Position)
+						local pad = 1.2
+						if math.abs(localPos.X) <= (size.X * 0.5 + pad)
+							and math.abs(localPos.Y) <= (size.Y * 0.5 + pad)
+							and math.abs(localPos.Z) <= (size.Z * 0.5 + pad)
+						then
+							return true
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+local function BuildSightRaycastParams(char: Model?, rootModel: Instance?): RaycastParams
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.IgnoreWater = true
+
+	local exclude = {}
+	if char then table.insert(exclude, char) end
+	if rootModel then table.insert(exclude, rootModel) end
+
+	-- Không loại trừ HidingSpot để cánh tủ/vách tủ chặn tia nhìn
+	for _, room in ipairs(GetNearbyRooms()) do
+		for _, desc in ipairs(room:GetDescendants()) do
+			if desc:IsA("BasePart") and desc.CanCollide == false and desc.Transparency >= 0.95 then
+				table.insert(exclude, desc)
+			end
+		end
+	end
+
+	params.FilterDescendantsInstances = exclude
+	return params
+end
+
+local function HasLineOfSightToCharacter(origin: Vector3?, char: Model?, maxRange: number, rootModel: Instance?): boolean
+	if not origin or not char then return false end
+
+	local hrp = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local head = char:FindFirstChild("Head") :: BasePart?
+	local fallbackRoot = hrp or char.PrimaryPart or char:FindFirstChildWhichIsA("BasePart")
+	if not fallbackRoot and not head then return false end
+
+	if IsCharacterHidden(char, fallbackRoot) then
+		return false
+	end
+
+	local params = BuildSightRaycastParams(char, rootModel)
+	local samplePoints = {}
+	if fallbackRoot then
+		table.insert(samplePoints, fallbackRoot.Position)
+		table.insert(samplePoints, fallbackRoot.Position + (fallbackRoot.CFrame.RightVector * 0.7))
+		table.insert(samplePoints, fallbackRoot.Position - (fallbackRoot.CFrame.RightVector * 0.7))
+	end
+	if head then
+		table.insert(samplePoints, head.Position)
+		table.insert(samplePoints, head.Position + Vector3.new(0, 0.45, 0))
+	end
+
+	local clearCount = 0
+	for _, pt in ipairs(samplePoints) do
+		local delta = pt - origin
+		local dist = delta.Magnitude
+		if dist > 0.01 and dist <= maxRange then
+			local dir = delta.Unit
+			local hit = workspace:Spherecast(origin, 0.75, dir * dist, params) or workspace:Raycast(origin, dir * dist, params)
+			if hit == nil then
+				clearCount = clearCount + 1
+			end
+		end
+	end
+
+	return clearCount >= 2
+end
+
 local function loadSound(soundId: string): Sound?
 	if not soundId or soundId == "" then return nil end
 	local sound = Instance.new("Sound")
@@ -408,17 +527,17 @@ local function PlayRipperJumpscare(entity: any)
 	local ripperConfig = config.Damage.JumpscareRipper or {}
 	local entityModel = entity.Model
 
-	task.spawn(function()
+			task.spawn(function()
 		local player = LocalPlayer
-		local character = Character
-		local humanoid = Humanoid
-		local humanoidRootPart = RootPart
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildWhichIsA("Humanoid")
+		local humanoidRootPart = character and (character:FindFirstChild("HumanoidRootPart") or character.PrimaryPart or character:FindFirstChildWhichIsA("BasePart"))
 		local camera = workspace.CurrentCamera
 
 		local targetPartName = ripperConfig.TargetPartName or "Ripe"
-		local primaryPart = entityModel.PrimaryPart or entityModel:FindFirstChild(targetPartName, true) or entityModel:FindFirstChildWhichIsA("BasePart", true)
+		local primaryPart = entityModel and (entityModel.PrimaryPart or entityModel:FindFirstChild(targetPartName, true) or entityModel:FindFirstChildWhichIsA("BasePart", true))
 
-		if not (entityModel and humanoid and humanoidRootPart and primaryPart and camera) then return end
+		if not (entityModel and character and humanoid and humanoidRootPart and primaryPart and camera) then return end
 
 		local originalWalkSpeed = humanoid.WalkSpeed
 		local originalJumpPower = humanoid.JumpPower
@@ -549,7 +668,7 @@ end
 		Jumpscare.PlaybackSpeed = 1
 
 		local slamUrl = ripperConfig.SlamSoundUrl or ripperConfig.SlamSoundId or "rbxassetid://0"
-local slam = GetGitSound(slamUrl, "Ripper_Slam_SFX", 1, 1)
+local slam = GetGitSound(slamUrl, "Ripper_Slam_SFX", 10, 1)
 if slam then
 	slam:Play()
 end
@@ -608,7 +727,7 @@ end
 
 				to = false
 
-		local deathCause = config.Death.Cause ~= "" and config.Death.Cause or "Ripper"
+		local deathCause = config.Death.Cause ~= "" and config.Death.Cause or "Entity"
 		pcall(function()
 			GameStats["Player_".. player.Name].Total.DeathCause.Value = deathCause
 		end)
@@ -781,19 +900,21 @@ local function FixRoomLights(room: Model)
 	end
 end
 
-local function PlayerHasItemEquipped(name: string): boolean
+local function HasEquipped(name: string): boolean
 	local tool = Character:FindFirstChildOfClass("Tool")
-	if tool and tool.Name == name then
+	if tool and (tool.Name == name or tool:HasTag(name)) then
 		return true, tool
 	end
 	return false
-end	
+end
 
 local function CrucifixEntity(entity: any)
 	local model = entity.Model
 	local config = entity.Config
+
 	local resist = config.Crucifixion.Resist
 
+	-- \\ Setup
 	local entityPivot = model:GetPivot()
 
 	local params = RaycastParams.new()
@@ -805,12 +926,10 @@ local function CrucifixEntity(entity: any)
 
 	model:SetAttribute("BeingBanished", true)
 
+	-- \\ Variables
 	local MainGame = Modules.Main_Game
 	local CamShaker = MainGame and MainGame.camShaker
-	local TheShake
-	if CamShaker then
-		TheShake = CamShaker:StartShake(5, 20, 2, Vector3.zero)
-	end
+	local TheShake = CamShaker and CamShaker:StartShake(5, 20, 2, Vector3.zero)
 
 	local Repentance = Assets.Repentance:Clone()
 	local Crucifix = Repentance.Crucifix
@@ -819,6 +938,7 @@ local function CrucifixEntity(entity: any)
 	local EntityPart = Repentance.Entity
 	local Sound = Handle[resist and "SoundFail" or "Sound"]
 
+	-- \\ Repentance setup
 	Repentance:PivotTo(CFrame.new(result.Position))
 	Crucifix:PivotTo(Character:GetPivot())
 	EntityPart.CFrame = entityPivot
@@ -849,11 +969,14 @@ local function CrucifixEntity(entity: any)
 		end
 	end
 
-	local Color = Color3.fromRGB(137, 207, 255)
+	-- \\ Set pentagram color
+	local typeKey = (config.Crucifixion and config.Crucifixion.Type and string.lower(config.Crucifixion.Type)) or "guiding"
+	local typeData = Storage.CrucifixTypes[typeKey] or Storage.CrucifixTypes.guiding
+	local Color = typeData.Color
 
 	for _, v in next, Repentance:QueryDescendants(".GiveMeColor") do
 		if v:IsA("Light") or v:IsA("BasePart") then
-			v.Color = Color	
+			v.Color = Color
 		elseif v:IsA("ParticleEmitter") or v:IsA("Beam") then
 			v.Color = ColorSequence.new({
 				ColorSequenceKeypoint.new(0, Color),
@@ -862,6 +985,7 @@ local function CrucifixEntity(entity: any)
 		end
 	end
 
+	-- \\ Lock entity model to EntityPart
 	task.spawn(function()
 		if not resist then
 			while EntityPart.Parent do
@@ -872,6 +996,7 @@ local function CrucifixEntity(entity: any)
 		end
 	end)
 
+	-- \\ Pentagram animation
 	TweenService:Create(
 		Pentagram.Circle,
 		TweenInfo.new(2, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out),
@@ -880,6 +1005,7 @@ local function CrucifixEntity(entity: any)
 
 	task.delay(2, Pentagram.Circle.Destroy, Pentagram.Circle)
 
+	-- \\ Crucifix hover
 	Handle.BodyPosition.Position = (Character:GetPivot() * CFrame.new(1, 4, -6)).Position
 
 	TweenService:Create(
@@ -889,6 +1015,7 @@ local function CrucifixEntity(entity: any)
 	):Play()
 
 	task.delay(3, function()
+		-- \\ Break off shards
 		for _, shard in next, Handle.Shards:GetChildren() do
 			shard.CollisionGroup = "NoPlayer"
 			shard.CanCollide = true
@@ -898,6 +1025,7 @@ local function CrucifixEntity(entity: any)
 	end)
 
 	if not resist then
+		-- \\ Start raising entity
 		TweenService:Create(
 			EntityPart,
 			TweenInfo.new(3, Enum.EasingStyle.Elastic, Enum.EasingDirection.In),
@@ -905,6 +1033,7 @@ local function CrucifixEntity(entity: any)
 		):Play()
 	end
 
+	-- \\ Ritual animation
 	task.spawn(function()
 		waitUntil(2.625)
 
@@ -931,6 +1060,7 @@ local function CrucifixEntity(entity: any)
 		}):Play()
 
 		if not resist then
+			-- \\ Big light things
 			TweenService:Create(
 				Handle.Light,
 				TweenInfo.new(1, Enum.EasingStyle.Circular, Enum.EasingDirection.InOut),
@@ -948,15 +1078,18 @@ local function CrucifixEntity(entity: any)
 		end
 	end)
 
+	-- \\ Crucifix actions
 	if not resist then
 		waitUntil(2.5)
 
+		-- \\ Lower entity
 		TweenService:Create(
 			EntityPart,
 			TweenInfo.new(3, Enum.EasingStyle.Back, Enum.EasingDirection.In),
 			{ CFrame = EntityPart.CFrame - Vector3.new(0, 50, 0) }
 		):Play()
 
+		-- \\ Mute entity sounds
 		for _, s in next, model:QueryDescendants("Sound") do
 			if s:GetAttribute("VolumeIgnore") then continue end
 
@@ -989,9 +1122,10 @@ local function CrucifixEntity(entity: any)
 
 		if TheShake then TheShake:StartFadeOut(3) end
 
+		-- \\ Fade pentagram to red
 		task.spawn(function()
 			local color = Instance.new("Color3Value")
-			color.Value = Color3.fromRGB(137, 207, 255)
+			color.Value = Color
 
 			local tween = TweenService:Create(
 				color,
@@ -1018,6 +1152,7 @@ local function CrucifixEntity(entity: any)
 		waitUntil(9.625)
 	end
 
+	-- \\ Crucifix glow explode
 	TweenService:Create(
 		Handle.Glow,
 		TweenInfo.new(1),
@@ -1672,19 +1807,17 @@ Module.Run = function(self, entity: any, copyEntity: boolean, isReboundRespawn: 
 		do
 			if model:GetAttribute("Paused") then continue end
 
-			local origin = model:GetPivot().Position
+						local origin = model:GetPivot().Position
 			local char = LocalPlayer.Character
-			local root = char and (char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"))
-			if not root then continue end
+			local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+			local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart or char:FindFirstChildWhichIsA("BasePart"))
+			if not root or not hum then continue end
 			local charOrigin = root.Position
 
+			local isHidden = IsCharacterHidden(char, root)
 			local inSight = false
-			if (charOrigin - origin).Magnitude <= config.Damage.Range then
-				local params = RaycastParams.new()
-				params.FilterType = Enum.RaycastFilterType.Exclude
-				params.FilterDescendantsInstances = {Character, model, CollectionService:GetTagged("HidingSpot")}
-
-				inSight = workspace:Raycast(origin, charOrigin - origin, params) == nil
+			if (charOrigin - origin).Magnitude <= config.Damage.Range and not isHidden then
+				inSight = HasLineOfSightToCharacter(origin, char, config.Damage.Range, model)
 			end
 
 			if config.Movement and config.Movement.ChasePlayerWhenSee and not model:GetAttribute("IsChasing") then
@@ -1811,29 +1944,28 @@ Module.Run = function(self, entity: any, copyEntity: boolean, isReboundRespawn: 
 			end
 
 						local usedCrucifix = false
-			do
-				local crucifixion = config.Crucifixion
-				if
-					crucifixion.Enabled
-					and crucifixion.Range > 0
-					and (charOrigin - origin).Magnitude <= crucifixion.Range
-					and inSight
-				then
-					local hasTool, tool = PlayerHasItemEquipped("Crucifix")
-					if hasTool and tool and not model:GetAttribute("BeingBanished") then
-						if typeof(debug.CrucifixionOverwrite) == "function" then
-							entity:RunCallback("CrucifixionOverwrite")
-						else
-							tool:Destroy()
-							model:SetAttribute("Paused", true)
-							task.spawn(entity.RunCallback, entity, "OnCrucified")
-							CrucifixEntity(entity)
-						end
-						usedCrucifix = true
-					end
-				end
+do
+	local crucifixion = config.Crucifixion
+	if
+		crucifixion.Enabled
+		and crucifixion.Range > 0
+		and (charOrigin - origin).Magnitude <= crucifixion.Range
+		and inSight
+	then
+		local hasTool, tool = HasEquipped("Crucifix")
+		if hasTool and tool and not model:GetAttribute("BeingBanished") then
+			if typeof(debug.CrucifixionOverwrite) == "function" then
+				entity:RunCallback("CrucifixionOverwrite")
+			else
+				tool:Destroy()
+				model:SetAttribute("Paused", true)
+				task.spawn(entity.RunCallback, entity, "OnCrucified")
+				CrucifixEntity(entity)
 			end
-
+			usedCrucifix = true
+		end
+	end
+end
 			if
 				not model:GetAttribute("Paused")
 				and not usedCrucifix
@@ -1842,17 +1974,17 @@ Module.Run = function(self, entity: any, copyEntity: boolean, isReboundRespawn: 
 				local damage = config.Damage
 				local ripper = damage.JumpscareRipper
 
-				if
+								if
 					damage.Enabled == true
 					and damage.Range > 0
-					and Humanoid.Health > 0
-					and (not Character:GetAttribute("Hiding") or damage.IgnoreHiding)
+					and hum.Health > 0
+					and (not isHidden or damage.IgnoreHiding)
 					and model:GetAttribute("Damage")
 					and not model:GetAttribute("BeingBanished")
 					and (charOrigin - origin).Magnitude <= damage.Range
-					and inSight
+					and (inSight or damage.IgnoreHiding)
 				then
-					local isMoving = (Humanoid.MoveDirection.Magnitude > 0) or ((RootPart.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude > 0.5)
+					local isMoving = (hum.MoveDirection.Magnitude > 0) or ((root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude > 0.5)
 					local shouldDamage = true
 
 					if damage.KillOnMove then
@@ -1930,45 +2062,44 @@ Module.Run = function(self, entity: any, copyEntity: boolean, isReboundRespawn: 
 			and reboundCfg.Enabled == true
 			and (reboundCfg.UseFigureNodes == true or reboundType == "FIGURENODES")
 
-if useFigurePatrol then
-	local figureNodes = GetSortedFigureNodes()
-	if #figureNodes > 0 then
-		local loops = math.max(1, math.random(reboundCfg.Min or 1, reboundCfg.Max or 1))
-		local returnCf = GetRoom50ReturnCFrame(config, model)
+		if useFigurePatrol then
+			local figureNodes = GetSortedFigureNodes()
+			if #figureNodes > 0 then
+				local loops = math.max(1, math.random(reboundCfg.Min or 1, reboundCfg.Max or 1))
+				local returnCf = GetRoom50ReturnCFrame(config, model)
 
-		for loopIdx = 1, loops do
-			if not entity:IsAlive() or model:GetAttribute("IsChasing") then
-				break
-			end
+				for loopIdx = 1, loops do
+					if not entity:IsAlive() or model:GetAttribute("IsChasing") then
+						break
+					end
 
-			if loopIdx > 1 and (reboundCfg.Delay or 0) > 0 then
-				task.wait(reboundCfg.Delay)
-			end
+					if loopIdx > 1 and (reboundCfg.Delay or 0) > 0 then
+						task.wait(reboundCfg.Delay)
+					end
 
-			model:SetAttribute("Damage", true)
-			task.spawn(entity.RunCallback, entity, "OnRebounding", true)
+					model:SetAttribute("Damage", true)
+					task.spawn(entity.RunCallback, entity, "OnRebounding", true)
 
-			for _, node in ipairs(figureNodes) do
-				if not entity:IsAlive() or model:GetAttribute("IsChasing") then
-					break
+					for _, node in ipairs(figureNodes) do
+						if not entity:IsAlive() or model:GetAttribute("IsChasing") then
+							break
+						end
+						if node and node.Parent then
+							local targetCf = node.CFrame + Vector3.new(0, config.Entity.HeightOffset or 0, 0)
+							EntityMoveTo(model, targetCf, config)
+							task.spawn(entity.RunCallback, entity, "OnReachNode", node)
+						end
+					end
+
+					if entity:IsAlive() and not model:GetAttribute("IsChasing") then
+						EntityMoveTo(model, returnCf, config)
+					end
+
+					task.spawn(entity.RunCallback, entity, "OnRebounding", false)
 				end
-				if node and node.Parent then
-					local targetCf = node.CFrame + Vector3.new(0, config.Entity.HeightOffset or 0, 0)
-					EntityMoveTo(model, targetCf, config)
-					task.spawn(entity.RunCallback, entity, "OnReachNode", node)
-				end
 			end
-
-			if entity:IsAlive() and not model:GetAttribute("IsChasing") then
-				EntityMoveTo(model, returnCf, config)
-			end
-
-			task.spawn(entity.RunCallback, entity, "OnRebounding", false)
-		end
-	end
-elseif reboundType == "AMBUSH" then
-	-- giữ nguyên code AMBUSH hiện tại
-			local pathfindNodes = GetPathfindNodesAmbush(config)
+		elseif reboundType == "AMBUSH" then
+	 	local pathfindNodes = GetPathfindNodesAmbush(config)
 
 			if config.Movement and config.Movement.IsMoveWhenWHere then
 				local multiTarget = GetMultiModelTarget()
