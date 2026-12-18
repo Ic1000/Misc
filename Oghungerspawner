@@ -190,10 +190,21 @@ local CONST = {
 				Break = true
 			},
 			Death = {
-				Type = "Guiding",
-				Hints = {"Death", "Hints", "Go", "Here"},
-				Cause = ""
-			}
+    Type = "Auto", -- "Auto" | "Guiding" | "Curious" | "Blue" | "Yellow"
+    AutoFloorByGuiding = true, -- Hotel & Mines -> Guiding; floor khác -> Curious
+    CounterKey = "", -- Rỗng thì tự lấy Entity.Name để đếm riêng
+    Limit = nil, -- nil/0/không phải số = không giới hạn; số > 0 (vd: 3) = chạm mốc quay lại từ đầu
+    Hints = {"Death", "Hints", "Go", "Here"},
+    GuidingHints = {
+        [1] = {"Hint", "Hint", "Hint"},
+        [2] = {"Hint", "Hint", "Hint"},
+    },
+    CuriousHints = {
+        [1] = {"Hint", "Hint", "Hint"},
+        [2] = {"Hint", "Hint", "Hint"},
+    },
+    Cause = "Template"
+}
 		},
 				DEBUG = {
 			OnSpawned = function() end,
@@ -1185,6 +1196,68 @@ local function IsPlayerProtected(): boolean
 	return (tick() - LastRespawn) <= LocalPlayer:GetAttribute("SpawnProtection")
 end
 
+local EntityDeathCounts = {}
+
+local function GetCurrentFloorName(): string
+    local floorObj = GameData and GameData:FindFirstChild("Floor")
+    return floorObj and tostring(floorObj.Value) or ""
+end
+
+local function ResolveDeathStyleAndPool(deathCfg: any, entityName: string)
+	local cfgType = string.lower(tostring((deathCfg and deathCfg.Type) or "Auto"))
+	local isAutoType = (cfgType == "auto" or cfgType == "")
+	local autoFloorActive = isAutoType and (deathCfg.AutoFloorByGuiding == true)
+
+	local floorLower = string.lower(GetCurrentFloorName())
+	local isGuidingFloor = (floorLower == "hotel" or floorLower == "mines")
+
+	local style = "Guiding"
+
+	if autoFloorActive then
+		style = isGuidingFloor and "Guiding" or "Curious"
+	elseif table.find(Storage.DeathTypes.Yellow, cfgType) then
+		style = "Curious"
+	elseif table.find(Storage.DeathTypes.Blue, cfgType) then
+		style = "Guiding"
+	else
+		style = "Guiding"
+	end
+
+	local counterKey = (typeof(deathCfg.CounterKey) == "string" and deathCfg.CounterKey ~= "")
+		and deathCfg.CounterKey
+		or (entityName ~= "" and entityName or "DefaultEntity")
+
+	local rawCount = (EntityDeathCounts[counterKey] or 0) + 1
+	EntityDeathCounts[counterKey] = rawCount
+
+	local limitNum = tonumber(deathCfg.Limit)
+	local effectiveCount = rawCount
+	if limitNum and limitNum > 0 then
+		local wholeLimit = math.floor(limitNum)
+		if wholeLimit > 0 then
+			effectiveCount = ((rawCount - 1) % wholeLimit) + 1
+		end
+	end
+
+	local pool = (style == "Curious")
+		and (deathCfg.CuriousHints or deathCfg.Hints)
+		or (deathCfg.GuidingHints or deathCfg.Hints)
+
+	local hints = nil
+	if typeof(pool) == "table" and #pool > 0 then
+		if pool[effectiveCount] ~= nil then
+			hints = pool[effectiveCount]
+		elseif typeof(pool[1]) == "table" then
+			hints = pool[math.min(effectiveCount, #pool)]
+		else
+			hints = pool
+		end
+	end
+
+	local colour = (style == "Curious") and "Yellow" or "Blue"
+	return hints, colour, effectiveCount
+end
+
 local function DamagePlayer(entity: any)
 	if Humanoid.Health <= 0 or IsPlayerProtected() then return end
 
@@ -1204,28 +1277,14 @@ local function DamagePlayer(entity: any)
 	else
 		task.spawn(entity.RunCallback, entity, "OnKillPlayer")
 
-		if #config.Death.Hints > 0 then
+		local entityName = (config.Entity and config.Entity.Name) or (entity.Model and entity.Model.Name) or "Entity"
+		local hints, colour = ResolveDeathStyleAndPool(config.Death, entityName)
+
+		if hints and #hints > 0 then
 			PlayerGui.MainUI.Death:GetPropertyChangedSignal("Visible"):Wait()
 
-			local colour;
-			for name, values in next, Storage.DeathTypes do
-				if table.find(values, config.Death.Type:lower()) then
-					colour = name
-				end
-			end
-			if not colour then
-				for _, c in next, PlayerGui.MainUI.Initiator.Main_Game.Health.Music:GetChildren() do
-					if c.Name:lower() == config.Death.Type:lower() then
-						colour = c.Name
-					end
-				end
-			end
-			if not colour then
-				colour = "Blue"
-			end
-
 			if firesignal then
-				firesignal(Remotes.DeathHint.OnClientEvent, config.Death.Hints, colour)
+				firesignal(Remotes.DeathHint.OnClientEvent, hints, colour)
 			else
 				warn(debug.traceback("function 'firesignal' not supported by exploit, ignoring death hints"))
 			end
@@ -1236,7 +1295,6 @@ local function DamagePlayer(entity: any)
 			GameStats["Player_".. LocalPlayer.Name].Total.DeathCause.Value = cause
 		end
 	end
-end
 
 local function GetNodesFromRoom(room: Model, reversed: boolean, config: any?): { BasePart }
 	local nodes = {}
